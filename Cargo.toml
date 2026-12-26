@@ -1,9 +1,9 @@
 [package]
 name = "waygui"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Shared immediate-mode Wayland/Cairo widget toolkit (waypad, hhd, waypaint)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared immediate-mode Wayland/Cairo widget toolkit for Waypaint, Waypad and HHD"
 
 [dependencies]
 cairo-rs = "0.22"
