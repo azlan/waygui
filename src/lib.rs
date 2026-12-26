@@ -192,6 +192,8 @@ pub struct UiState {
     /// Overlay widgets (menus, combo lists, dialogs) claim presses
     /// ahead of widgets drawn earlier beneath them.
     pub claim_priority: bool,
+    /// `claim_priority` saved by `dialog()` for `dialog_end()` to restore.
+    dialog_claim_saved: Option<bool>,
     /// Combo dropdown registered by `combo()` this frame, drawn
     /// late by `combo_overlay()`: (id, header rect, options, current).
     pub combo_overlay: Option<(String, Rect, Vec<String>, String)>,
@@ -212,8 +214,11 @@ pub struct UiState {
     /// pushed in draw order and cleared each frame.
     pub cursor_rects: Vec<(Rect, CursorKind)>,
     pub scroll_regions: Vec<(String, Rect)>,
-    /// While true, widgets under a modal overlay (dialog) ignore
-    /// presses. The overlay itself turns it off while drawing.
+    /// While true, widgets ignore presses. Callers preset this
+    /// before drawing background widgets under a modal overlay and
+    /// clear it while drawing the overlay itself; `dialog()` does
+    /// not toggle it (it blocks presses and sets claim priority —
+    /// call `dialog_end()` after the dialog content to restore).
     pub modal: bool,
     /// Set by widgets when an interaction fired (click/selection/edit):
     /// callers can derive "needs one more repaint" from it. Reset by
@@ -241,7 +246,7 @@ pub struct UiState {
     font_ext_cache: std::cell::RefCell<HashMap<(u8, u64), (f64, f64)>>,
     /// Font override signature for invalidating the two metric caches
     /// when the user switches editor font family/size at runtime.
-    metrics_font_tag: std::cell::RefCell<(String, u64, bool)>,
+    metrics_font_tag: std::cell::RefCell<(String, u64, usize)>,
     /// Text copied with Ctrl+C/X in a field (drained by the app).
     pub clipboard_out: Option<String>,
     /// Field id requesting a paste (Ctrl+V in a field).
@@ -456,6 +461,7 @@ impl<'a> Ui<'a> {
     // ---- drawing primitives ----
 
     fn set_font(&self, kind: FontKind, size: f64) {
+        self.check_metrics_tag();
         let sz = match kind {
             FontKind::Mono | FontKind::MonoBold if self.st.font_size > 0.0 => self.st.font_size,
             _ => size,
@@ -644,22 +650,26 @@ impl<'a> Ui<'a> {
             .ctx
             .font_extents()
             .map(|e| (e.height(), e.ascent()))
-            .unwrap_or((size * 1.38, size * 1.08));
+            .unwrap_or((sz * 1.38, sz * 1.08));
         self.st.font_ext_cache.borrow_mut().insert(key, v);
         v
     }
 
     fn check_metrics_tag(&self) {
-        let tag = (
-            self.st.font_family.clone(),
-            self.st.font_size.to_bits(),
-            self.st.font_face.is_some(),
-        );
+        let face_id = self
+            .st
+            .font_face
+            .as_ref()
+            .map_or(0, |f| f.to_raw_none() as usize);
+        let size_bits = self.st.font_size.to_bits();
         let mut cur = self.st.metrics_font_tag.borrow_mut();
-        if *cur != tag {
+        if cur.1 != size_bits || cur.2 != face_id || cur.0 != self.st.font_family {
             self.st.measure_cache.borrow_mut().clear();
             self.st.font_ext_cache.borrow_mut().clear();
-            *cur = tag;
+            // The scaled-font cache key is only (kind, size), so it must
+            // be dropped too or Mono widgets keep the old face.
+            self.st.font_cache.borrow_mut().clear();
+            *cur = (self.st.font_family.clone(), size_bits, face_id);
         }
     }
 
@@ -911,9 +921,10 @@ impl<'a> Ui<'a> {
         }
         let hovered = enabled && self.hovered(r);
         let pressed = enabled && self.st.active.as_deref() == Some(id);
-        let claimed = enabled && self.claim_press(id, r);
+        // Disabled buttons still claim the press (without firing) so a
+        // clickable underneath doesn't activate through them.
+        let claimed = self.claim_press(id, r);
         let _ = claimed;
-        if enabled {}
         // Close glyphs (tab ×, dialog ×) are ghost buttons in
         // Breeze: no face, rounded hover wash only.
         let is_close = label == "×";
@@ -1297,34 +1308,46 @@ impl<'a> Ui<'a> {
                     s if s == KEY_Escape => {
                         self.st.focus = None;
                         outcome = FieldOutcome::Cancelled;
+                        break;
                     }
                     s if s == KEY_Return || s == KEY_KP_Enter => {
                         outcome = FieldOutcome::Submitted;
+                        break;
                     }
                     s if s == KEY_BackSpace => {
                         let (lo, hi) = sel_range(st, value.len());
+                        let mut deleted = false;
                         if lo < hi {
                             value.replace_range(lo..hi, "");
                             st.cursor = lo;
+                            deleted = true;
                         } else if st.cursor > 0 {
                             let prev = prev_char_boundary(value, st.cursor);
                             value.replace_range(prev..st.cursor, "");
                             st.cursor = prev;
+                            deleted = true;
                         }
                         st.anchor = None;
-                        outcome = FieldOutcome::Changed;
+                        if deleted {
+                            outcome = FieldOutcome::Changed;
+                        }
                     }
                     s if s == KEY_Delete => {
                         let (lo, hi) = sel_range(st, value.len());
+                        let mut deleted = false;
                         if lo < hi {
                             value.replace_range(lo..hi, "");
                             st.cursor = lo;
+                            deleted = true;
                         } else if st.cursor < value.len() {
                             let next = next_char_boundary(value, st.cursor);
                             value.replace_range(st.cursor..next, "");
+                            deleted = true;
                         }
                         st.anchor = None;
-                        outcome = FieldOutcome::Changed;
+                        if deleted {
+                            outcome = FieldOutcome::Changed;
+                        }
                     }
                     s if s == KEY_Left => {
                         if k.shift {
@@ -1603,6 +1626,7 @@ impl<'a> Ui<'a> {
         let _ = self.claim_press(&arrow_id, btn_r);
         if self.released_inside(&arrow_id, btn_r) {
             self.st.active = None;
+            self.close_menus();
             self.st.open_combo = if is_open { None } else { Some(id.to_string()) };
             self.st.changed = true;
         }
@@ -1725,6 +1749,7 @@ impl<'a> Ui<'a> {
         self.st.claim_priority = saved_priority;
         chosen.map(|i| {
             self.st.open_combo = None;
+            self.st.last_combo_list = None;
             self.st.active = None;
             self.st.changed = true;
             (id, i)
@@ -1757,6 +1782,8 @@ impl<'a> Ui<'a> {
                 self.st.open_menu = Some(menu.label.to_string());
                 self.st.open_submenu = None;
                 self.st.menu_sel = None;
+                self.st.submenu_sel = None;
+                self.st.submenu_kbd = false;
                 self.st.changed = true;
             }
             self.text(
@@ -1777,6 +1804,9 @@ impl<'a> Ui<'a> {
                         Some(menu.label.to_string())
                     };
                     self.st.open_submenu = None;
+                    self.st.menu_sel = None;
+                    self.st.submenu_sel = None;
+                    self.st.submenu_kbd = false;
                     self.st.changed = true;
                 }
             }
@@ -2057,7 +2087,7 @@ impl<'a> Ui<'a> {
                             fg,
                         );
                     }
-                    if *enabled && !self.st.press_claimed {
+                    if *enabled && !self.st.modal && !self.st.press_claimed {
                         if let Some((px, py)) = self.st.press {
                             if r.contains(px, py) {
                                 self.st.press_claimed = true;
@@ -2168,11 +2198,18 @@ impl<'a> Ui<'a> {
     }
 
     pub fn close_menus(&mut self) {
-        if self.st.open_menu.is_some() || self.st.open_submenu.is_some() {
+        if self.st.open_menu.is_some()
+            || self.st.open_submenu.is_some()
+            || self.st.menu_sel.is_some()
+            || self.st.submenu_sel.is_some()
+        {
             self.st.changed = true;
         }
         self.st.open_menu = None;
         self.st.open_submenu = None;
+        self.st.menu_sel = None;
+        self.st.submenu_sel = None;
+        self.st.submenu_kbd = false;
     }
 
     pub fn close_combo(&mut self) {
@@ -2180,6 +2217,7 @@ impl<'a> Ui<'a> {
             self.st.changed = true;
         }
         self.st.open_combo = None;
+        self.st.last_combo_list = None;
     }
 
     /// Horizontal splitter: while dragged, returns Some(pointer_y).
@@ -2214,6 +2252,9 @@ impl<'a> Ui<'a> {
     /// with title bar + close button. Returns (content_rect, closed).
     /// Presses are blocked for the editor while open (block rects).
     pub fn dialog(&mut self, win: Rect, title: &str, w: f64, h: f64) -> (Rect, bool) {
+        if self.st.dialog_claim_saved.is_none() {
+            self.st.dialog_claim_saved = Some(self.st.claim_priority);
+        }
         self.st.claim_priority = true;
         self.block_press(win);
         self.set_cursor(win, CursorKind::Default);
@@ -2242,6 +2283,15 @@ impl<'a> Ui<'a> {
         let close_r = Rect::new(panel.right() - 30.0, panel.y + 3.0, 24.0, 22.0);
         let closed = self.button("__dialog_close", close_r, "×", true);
         (panel.inset(12.0).with_top(panel.y + title_h + 10.0), closed)
+    }
+
+    /// Restore the claim priority saved by `dialog()`. Call after
+    /// drawing dialog content (and clearing `modal` for it) so
+    /// widgets drawn later in the frame can't steal dialog presses.
+    pub fn dialog_end(&mut self) {
+        if let Some(saved) = self.st.dialog_claim_saved.take() {
+            self.st.claim_priority = saved;
+        }
     }
 }
 
@@ -2393,10 +2443,50 @@ mod tests {
             // Second call hits cache and must return the identical value.
             assert_eq!(ui.measure(s, FontKind::Sans, 13.0), direct);
         }
-        // Change editor font family -> tag mismatch clears caches cleanly.
+        // Change editor font family -> caches (including the scaled-font
+        // cache) must invalidate: Mono measure now matches direct extents
+        // in the new family instead of the stale Monospace result.
         ui.st.font_family = "Serif".to_string();
-        let _ = ui.measure("File", FontKind::Mono, 12.0);
+        let direct_mono = {
+            ui.set_font(FontKind::Mono, 12.0);
+            ctx.text_extents("MMMM").unwrap().x_advance()
+        };
+        assert_eq!(ui.measure("MMMM", FontKind::Mono, 12.0), direct_mono);
         assert!(st.measure_cache.borrow().len() > 0);
+    }
+
+    #[test]
+    fn close_menus_clears_keyboard_selection() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = UiState::new();
+        st.open_menu = Some("Edit".to_string());
+        st.open_submenu = Some("Edit/More".to_string());
+        st.menu_sel = Some(1);
+        st.submenu_sel = Some(2);
+        st.submenu_kbd = true;
+        let mut ui = Ui::new(&ctx, &mut st);
+        ui.close_menus();
+        assert_eq!(ui.st.open_menu, None);
+        assert_eq!(ui.st.menu_sel, None, "stale keyboard highlight cleared");
+        assert_eq!(ui.st.submenu_sel, None);
+        assert!(!ui.st.submenu_kbd);
+    }
+
+    #[test]
+    fn disabled_button_claims_press_over_clickable_beneath() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = UiState::new();
+        st.on_press(30.0, 30.0);
+        let r = Rect::new(10.0, 10.0, 80.0, 26.0);
+        let mut ui = Ui::new(&ctx, &mut st);
+        ui.begin_frame();
+        let fired = ui.button("disabled-btn", r, "Nope", false);
+        let beneath = ui.clickable("beneath", r);
+        assert!(!fired, "disabled button does not fire");
+        assert!(!beneath, "disabled button claims the press beneath it");
+        ui.end_frame();
     }
 
     #[test]
